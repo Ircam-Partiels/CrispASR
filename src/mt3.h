@@ -117,6 +117,48 @@ uint32_t mt3_sample_rate(const struct mt3_context* ctx);
 // Samples per model segment (inputs_length * hop_width = 32768).
 uint32_t mt3_segment_samples(const struct mt3_context* ctx);
 
+// Streaming transcription. The audio is transcribed segment by segment
+// (mt3_segment_samples() samples at 16 kHz, the last segment of the stream can
+// be shorter) with the decoding state kept between the segments, hence the
+// notes are exactly the notes of mt3_transcribe() on the whole signal (the
+// segments are the segments of mt3_transcribe() and they are padded the same
+// way). As the tokens of a segment can only be decoded once it is known
+// whether the segment is the last one (the times of the other segments are
+// clamped to the start of the next segment), the tokens of a segment are
+// decoded at the next call of mt3_stream_segment() or by mt3_stream_finish().
+// A stream uses the context exclusively (the context must not be used for
+// another transcription while the stream is alive).
+struct mt3_stream;
+
+// Returns nullptr on an allocation error.
+struct mt3_stream* mt3_stream_init(struct mt3_context* ctx);
+void mt3_stream_free(struct mt3_stream* stream);
+
+// Transcribes the next segment (1 to mt3_segment_samples() samples, fewer only
+// for the last segment) and decodes the tokens of the previous segment.
+// Returns 0 on success, nonzero on error.
+int mt3_stream_segment(struct mt3_stream* stream, const float* pcm, int n_samples);
+
+// Decodes the tokens of the last segment and closes the active notes (as
+// mt3_transcribe() at the end of the signal). Returns 0 on success, nonzero on
+// error. The stream cannot transcribe more segments afterwards.
+int mt3_stream_finish(struct mt3_stream* stream);
+
+// Moves the notes closed since the previous call (in the order of their
+// closing) into the result (free with mt3_result_free()). The `instrument`
+// field is not assigned (-1, it depends on the whole signal) and only the
+// fields `notes` and `n_notes` are set. Returns 0 on success, nonzero on error.
+int mt3_stream_take_notes(struct mt3_stream* stream, struct mt3_result* result);
+
+// Copies at most `capacity` notes that are still active (whose end is not yet
+// known, `end_time` is -1) and returns the number of active notes.
+int mt3_stream_active_notes(const struct mt3_stream* stream, struct mt3_note_event* notes, int capacity);
+
+// Returns the time of the decoding in seconds: the onsets of the notes that
+// are not yet known (neither active nor closed) and the ends of the active
+// notes are greater than or equal to this time.
+double mt3_stream_time(const struct mt3_stream* stream);
+
 // Per-stage parity against tools/reference_backends/mt3.py's ref.gguf
 // (mel / enc_input / enc_out / logits_step0 / logits_prefix). `pcm_16k` must be
 // the SAME 16 kHz mono signal the reference ran on.

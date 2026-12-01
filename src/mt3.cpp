@@ -329,6 +329,14 @@ struct mt3_segment {
 // inputs_length-frame segments (the last one short), and floor each start time
 // to 10 ms — that floor is not cosmetic, it is the offset every event time of
 // the segment is added to AND the max_decode_time clamp of the previous one.
+// The start time of the segment whose first frame is f0 (see mt3_split_segments).
+static double mt3_segment_start_time(int f0, int hop, int sample_rate, int steps_per_second) {
+    const double fps = (double)sample_rate / (double)hop;
+    double st = (double)f0 / fps;
+    st -= std::fmod(st, 1.0 / (double)steps_per_second);
+    return st;
+}
+
 static std::vector<mt3_segment> mt3_split_segments(int n_samples, int hop, int inputs_length, int sample_rate,
                                                    int steps_per_second) {
     std::vector<mt3_segment> segs;
@@ -336,13 +344,10 @@ static std::vector<mt3_segment> mt3_split_segments(int n_samples, int hop, int i
         return segs;
     const int padded = ((n_samples + hop - 1) / hop) * hop;
     const int num_frames = padded / hop;
-    const double fps = (double)sample_rate / (double)hop;
     for (int f0 = 0; f0 < num_frames; f0 += inputs_length) {
         const int f1 = std::min(f0 + inputs_length, num_frames);
-        double st = (double)f0 / fps;
-        st -= std::fmod(st, 1.0 / (double)steps_per_second);
         mt3_segment s;
-        s.start_time = st;
+        s.start_time = mt3_segment_start_time(f0, hop, sample_rate, steps_per_second);
         s.sample_begin = f0 * hop;
         s.sample_end = f1 * hop;
         segs.push_back(s);
@@ -1617,6 +1622,151 @@ extern "C" int mt3_transcribe(struct mt3_context* ctx, const float* pcm, int n_s
                 n_run, total_tokens, total_invalid, total_dropped, result->n_tie_ends, result->n_tied_pitches,
                 result->n_notes);
     return 0;
+}
+
+// ===========================================================================
+// Streaming transcription
+// ===========================================================================
+
+struct mt3_stream {
+    mt3_context* ctx = nullptr;
+    int max_steps = 0;
+    mt3_decode_state st;
+    int n_segments = 0;              // segments transcribed (encoder + greedy)
+    double pending_start_time = 0.0; // start time of the segment whose tokens are pending
+    std::vector<int> pending_tokens; // tokens of the last transcribed segment, not yet decoded
+    bool has_pending = false;
+    bool finished = false;
+    std::vector<float> mel, enc_out;
+};
+
+static mt3_note_event mt3_to_event(const mt3_note& n, bool active) {
+    mt3_note_event e{};
+    e.start_time = (float)n.start_s;
+    e.end_time = active ? -1.0f : (float)n.end_s;
+    e.pitch = n.pitch;
+    e.velocity = n.velocity;
+    e.program = n.program;
+    e.instrument = -1;
+    e.is_drum = n.is_drum;
+    return e;
+}
+
+// Decodes the pending tokens (as the segment i of mt3_transcribe, with the
+// clamp to the start of the next segment unless it is the last one).
+static void mt3_stream_decode_pending(mt3_stream* s, bool has_max, double max_time) {
+    if (!s->has_pending)
+        return;
+    const auto& hp = s->ctx->model.hp;
+    s->st.tied_pitches.clear();
+    s->st.is_tie_section = true;
+    mt3_decode_segment(s->st, s->pending_tokens, s->pending_start_time, has_max, max_time, s->ctx->codec,
+                       hp.num_special_tokens, hp.vocab_size, hp.eos_id);
+    s->pending_tokens.clear();
+    s->has_pending = false;
+}
+
+extern "C" struct mt3_stream* mt3_stream_init(struct mt3_context* ctx) {
+    if (!ctx)
+        return nullptr;
+    const auto& hp = ctx->model.hp;
+    auto* s = new mt3_stream();
+    s->ctx = ctx;
+    s->max_steps = ctx->params.max_decode_steps > 0 ? ctx->params.max_decode_steps : hp.targets_length;
+    if (!mt3_alloc_kv_cache(ctx, s->max_steps + 4)) {
+        delete s;
+        return nullptr;
+    }
+    return s;
+}
+
+extern "C" void mt3_stream_free(struct mt3_stream* stream) {
+    delete stream;
+}
+
+extern "C" int mt3_stream_segment(struct mt3_stream* s, const float* pcm, int n_samples) {
+    if (!s || s->finished || !pcm || n_samples <= 0)
+        return 1;
+    mt3_context* ctx = s->ctx;
+    const auto& hp = ctx->model.hp;
+    if (n_samples > hp.inputs_length * hp.hop_width)
+        return 1;
+    const int f0 = s->n_segments * hp.inputs_length;
+    const double start_time = mt3_segment_start_time(f0, hp.hop_width, hp.sample_rate, ctx->codec.steps_per_second);
+
+    // The segment is padded as the last segment of mt3_split_segments.
+    mt3_segment seg;
+    seg.start_time = start_time;
+    seg.sample_begin = 0;
+    seg.sample_end = ((n_samples + hp.hop_width - 1) / hp.hop_width) * hp.hop_width;
+    mt3_segment_mel(ctx, pcm, n_samples, seg, s->mel);
+    if (!mt3_run_encoder(ctx, s->mel.data(), hp.inputs_length, s->enc_out))
+        return 2;
+    if (!mt3_compute_cross_kv(ctx, s->enc_out.data(), hp.inputs_length))
+        return 2;
+    ggml_backend_buffer_clear(ctx->kv_buf, 0);
+    std::vector<int> tokens;
+    if (!mt3_greedy(ctx, s->max_steps, tokens, nullptr))
+        return 2;
+
+    // The previous segment is not the last one.
+    mt3_stream_decode_pending(s, true, start_time);
+    s->pending_tokens = std::move(tokens);
+    s->pending_start_time = start_time;
+    s->has_pending = true;
+    s->n_segments++;
+    return 0;
+}
+
+extern "C" int mt3_stream_finish(struct mt3_stream* s) {
+    if (!s)
+        return 1;
+    if (!s->finished) {
+        mt3_stream_decode_pending(s, false, 0.0);
+        mt3_flush(s->st);
+        s->finished = true;
+    }
+    return 0;
+}
+
+extern "C" int mt3_stream_take_notes(struct mt3_stream* s, struct mt3_result* result) {
+    if (!s || !result)
+        return 1;
+    *result = mt3_result{};
+    const auto& notes = s->st.notes;
+    if (notes.empty())
+        return 0;
+    result->notes = (mt3_note_event*)calloc(notes.size(), sizeof(mt3_note_event));
+    if (!result->notes)
+        return 2;
+    for (size_t i = 0; i < notes.size(); i++)
+        result->notes[i] = mt3_to_event(notes[i], false);
+    result->n_notes = (int)notes.size();
+    s->st.notes.clear();
+    return 0;
+}
+
+extern "C" int mt3_stream_active_notes(const struct mt3_stream* s, struct mt3_note_event* notes, int capacity) {
+    if (!s)
+        return 0;
+    const auto& active = s->st.active_pitches;
+    for (int i = 0; i < (int)active.size() && i < capacity && notes; i++) {
+        mt3_note n;
+        n.start_s = active[(size_t)i].onset;
+        n.pitch = active[(size_t)i].pitch;
+        n.velocity = active[(size_t)i].velocity;
+        n.program = active[(size_t)i].program;
+        n.is_drum = false;
+        notes[i] = mt3_to_event(n, true);
+    }
+    return (int)active.size();
+}
+
+extern "C" double mt3_stream_time(const struct mt3_stream* s) {
+    if (!s)
+        return 0.0;
+    // The events of the pending segment are not before its start time.
+    return s->has_pending ? std::max(s->st.current_time, s->pending_start_time) : s->st.current_time;
 }
 
 // ===========================================================================
