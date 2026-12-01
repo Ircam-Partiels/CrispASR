@@ -418,6 +418,10 @@ extern "C" struct beat_this_context* beat_this_init(const char* model_path, int 
         delete ctx;
         return nullptr;
     }
+    // Without it, the CPU backend uses GGML_DEFAULT_N_THREADS whatever
+    // n_threads (the spinning threads then exceed the cores of small machines,
+    // which is very slow).
+    core_cpu_backend::set_n_threads(ctx->backend, ctx->n_threads);
     if (!core_gguf::load_weights(model_path, ctx->backend, "beat-this", ctx->wl)) {
         beat_this_free(ctx);
         return nullptr;
