@@ -1394,6 +1394,10 @@ extern "C" struct mt3_context* mt3_init_from_file(const char* path, struct mt3_p
     }
 
     c->backend_cpu = core_cpu_backend::init();
+    // Without it, the CPU backend uses GGML_DEFAULT_N_THREADS whatever
+    // params.n_threads (the spinning threads then exceed the cores of small
+    // machines, which is very slow).
+    core_cpu_backend::set_n_threads(c->backend_cpu, params.n_threads);
     c->backend = c->backend_cpu;
     {
         const char* gpu_env = crispasr_env::get("CRISPASR_MT3_GPU");
