@@ -143,6 +143,37 @@ uint32_t hft_transformer_sample_rate(const struct hft_transformer_ctx* ctx);
 // free(); *out_frames receives T.
 float* hft_transformer_mel(struct hft_transformer_ctx* ctx, const float* pcm, int n_samples, int* out_frames);
 
+// Streaming transcription. The audio is transcribed as it is received, with
+// exactly the notes of hft_transformer_transcribe() on the whole signal: the
+// windows of the model are run as soon as their frames are available and the
+// notes are decided as soon as the following frames cannot change them (a
+// note is final once the next note of its pitch is decided, as a re-onset ends
+// the previous note). The memory does not depend on the duration of the
+// stream. A stream uses the context exclusively (the context must not be used
+// for another transcription while the stream is alive).
+struct hft_transformer_stream;
+
+// Returns nullptr on an allocation error.
+struct hft_transformer_stream* hft_transformer_stream_init(struct hft_transformer_ctx* ctx);
+void hft_transformer_stream_free(struct hft_transformer_stream* stream);
+
+// Transcribes the next samples (float32 mono PCM at 16 kHz, any number).
+// Returns 0 on success.
+int hft_transformer_stream_process(struct hft_transformer_stream* stream, const float* pcm, int n_samples);
+
+// Transcribes the end of the stream (the remaining notes become final).
+// Returns 0 on success. The stream cannot transcribe more samples afterwards.
+int hft_transformer_stream_finish(struct hft_transformer_stream* stream);
+
+// Moves the notes that became final since the previous call into the result
+// (free with hft_transformer_result_free()). Only `note_events`, `n_notes`
+// and `n_classes` are set, the notes are not sorted.
+int hft_transformer_stream_take_notes(struct hft_transformer_stream* stream, struct hft_transformer_result* result);
+
+// Returns the time in seconds before which no note that is not yet final can
+// start (infinity at the end of the stream).
+double hft_transformer_stream_time(const struct hft_transformer_stream* stream);
+
 #ifdef __cplusplus
 }
 #endif

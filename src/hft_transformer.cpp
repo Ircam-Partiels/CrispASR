@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -512,6 +514,32 @@ static std::vector<float> hft_log_mel(hft_transformer_ctx* ctx, const float* pcm
                              p, T_out);
 }
 
+// The frames of hft_log_mel() computed on a part of the center-padded signal
+// (the frame i of the part reads the samples [i * hop, i * hop + n_fft) of
+// the part), with exactly the same arithmetic.
+static std::vector<float> hft_log_mel_frames(hft_transformer_ctx* ctx, const float* padded, int n_samples, int& T_out) {
+    auto& hp = ctx->hp;
+    const int n_freqs = (int)hp.n_fft / 2 + 1;
+
+    core_mel::Params p;
+    p.n_fft = (int)hp.n_fft;
+    p.hop_length = (int)hp.hop_size;
+    p.win_length = (int)hp.n_fft;
+    p.n_mels = (int)hp.n_mels;
+    p.log_base = core_mel::LogBase::Ln;
+    p.log_guard = core_mel::LogGuard::AddEpsilon;
+    p.log_eps = hp.mel_eps;
+    p.spec_kind = core_mel::SpecKind::Power;
+    p.norm = core_mel::Normalization::None;
+    p.layout = core_mel::Layout::TimeMels;
+    p.fb_layout = core_mel::FbLayout::MelsFreqs;
+    p.matmul = core_mel::MatmulPrecision::Float;
+    p.center_pad = false;
+
+    return core_mel::compute(padded, n_samples, ctx->hann.data(), (int)hp.n_fft, ctx->mel_fb.data(), n_freqs,
+                             hft_fft_r2c, p, T_out);
+}
+
 float* hft_transformer_mel(struct hft_transformer_ctx* ctx, const float* pcm, int n_samples, int* out_frames) {
     if (!ctx || !pcm || n_samples <= 0)
         return nullptr;
@@ -788,14 +816,52 @@ struct hft_heads {
     int T = 0;
 };
 
-static bool hft_forward(hft_transformer_ctx* ctx, const float* pcm, int n_samples, hft_heads& out) {
+// Runs the model on one window: `window` holds the n_frame + 2 * n_margin
+// padded log-mel frames [n_frame + 2 * n_margin, n_mels] and the model answers
+// for the n_frame frames of the middle.
+static bool hft_run_window(hft_transformer_ctx* ctx, const float* window, std::vector<float>& tapbuf,
+                           std::vector<float>& encbuf, std::vector<float>& pitch_major, hft_window_out& wout) {
     auto& hp = ctx->hp;
     const int bins = (int)hp.n_mels;
-    const int margin = (int)hp.n_margin;
     const int taps = (int)hp.front_taps;
     const int NF = (int)hp.n_frame;
     const int K = (int)hp.classes_num;
     const int H = (int)hp.hidden;
+
+    int chunk = ctx->params.frame_chunk > 0 ? ctx->params.frame_chunk : HFT_FRAME_CHUNK_DEFAULT;
+    chunk = std::max(1, std::min(chunk, NF));
+    pitch_major.resize((size_t)H * NF * K);
+
+    for (int c0 = 0; c0 < NF; c0 += chunk) {
+        const int nc = std::min(chunk, NF - c0);
+        // taps[(f * bins + b) * taps + m] = window[(c0 + f + m) * bins + b]
+        tapbuf.resize((size_t)nc * bins * taps);
+        for (int f = 0; f < nc; f++) {
+            const int g = c0 + f;
+            for (int b = 0; b < bins; b++) {
+                float* dst = tapbuf.data() + ((size_t)f * bins + b) * taps;
+                const float* src = window + (size_t)g * bins + b;
+                for (int m = 0; m < taps; m++)
+                    dst[m] = src[(size_t)m * bins];
+            }
+        }
+        if (!hft_encode_chunk(ctx, tapbuf.data(), nc, encbuf))
+            return false;
+        // encbuf is [H, 88, nc]; the time decoder wants [H, n_frame, 88].
+        for (int f = 0; f < nc; f++)
+            for (int p = 0; p < K; p++)
+                std::memcpy(pitch_major.data() + ((size_t)p * NF + c0 + f) * H, encbuf.data() + ((size_t)f * K + p) * H,
+                            (size_t)H * sizeof(float));
+    }
+    return hft_decode_time(ctx, pitch_major.data(), wout);
+}
+
+static bool hft_forward(hft_transformer_ctx* ctx, const float* pcm, int n_samples, hft_heads& out) {
+    auto& hp = ctx->hp;
+    const int bins = (int)hp.n_mels;
+    const int margin = (int)hp.n_margin;
+    const int NF = (int)hp.n_frame;
+    const int K = (int)hp.classes_num;
 
     int T = 0;
     auto mel = hft_log_mel(ctx, pcm, n_samples, T);
@@ -817,36 +883,12 @@ static bool hft_forward(hft_transformer_ctx* ctx, const float* pcm, int n_sample
     out.mpe.assign((size_t)total * K, 0.0f);
     out.velocity.assign((size_t)total * K, 0.0f);
 
-    int chunk = ctx->params.frame_chunk > 0 ? ctx->params.frame_chunk : HFT_FRAME_CHUNK_DEFAULT;
-    chunk = std::max(1, std::min(chunk, NF));
-
-    std::vector<float> tapbuf, encbuf, pitch_major((size_t)H * NF * K);
+    std::vector<float> tapbuf, encbuf, pitch_major;
     hft_window_out wout;
 
     for (int base = 0; base < total; base += NF) {
         hft_bench_stage _b("window");
-        for (int c0 = 0; c0 < NF; c0 += chunk) {
-            const int nc = std::min(chunk, NF - c0);
-            // taps[(f * bins + b) * taps + m] = padded[(base + c0 + f + m) * bins + b]
-            tapbuf.resize((size_t)nc * bins * taps);
-            for (int f = 0; f < nc; f++) {
-                const int g = base + c0 + f;
-                for (int b = 0; b < bins; b++) {
-                    float* dst = tapbuf.data() + ((size_t)f * bins + b) * taps;
-                    const float* src = padded.data() + (size_t)g * bins + b;
-                    for (int m = 0; m < taps; m++)
-                        dst[m] = src[(size_t)m * bins];
-                }
-            }
-            if (!hft_encode_chunk(ctx, tapbuf.data(), nc, encbuf))
-                return false;
-            // encbuf is [H, 88, nc]; the time decoder wants [H, n_frame, 88].
-            for (int f = 0; f < nc; f++)
-                for (int p = 0; p < K; p++)
-                    std::memcpy(pitch_major.data() + ((size_t)p * NF + c0 + f) * H,
-                                encbuf.data() + ((size_t)f * K + p) * H, (size_t)H * sizeof(float));
-        }
-        if (!hft_decode_time(ctx, pitch_major.data(), wout))
+        if (!hft_run_window(ctx, padded.data() + (size_t)base * bins, tapbuf, encbuf, pitch_major, wout))
             return false;
         const int n = std::min(NF, total - base);
         const size_t off = (size_t)base * K;
@@ -870,6 +912,20 @@ struct hft_event {
 // the first strictly different neighbour is smaller. The time is then refined
 // between the neighbours, which is where hFT gets onset resolution finer than
 // its 16 ms frame.
+// The time of an event at the frame i of value v, refined between the values
+// l and r of its neighbours (if `refine`, i.e. if the frame is neither the
+// first nor the last one).
+static float hft_event_time(int i, float v, float l, float r, bool refine, float hop_sec) {
+    float t = (float)i * hop_sec;
+    if (refine) {
+        if (l > r)
+            t = (float)i * hop_sec - hop_sec * 0.5f * (l - r) / (v - r);
+        else if (r > l)
+            t = (float)i * hop_sec + hop_sec * 0.5f * (r - l) / (v - l);
+    }
+    return t;
+}
+
 static void hft_detect_event(const std::vector<float>& data, int T, int K, int pitch, float threshold, float hop_sec,
                              std::vector<hft_event>& out) {
     out.clear();
@@ -899,14 +955,8 @@ static void hft_detect_event(const std::vector<float>& data, int T, int K, int p
         }
         if (!ok)
             continue;
-        float t = (float)i * hop_sec;
-        if (i > 0 && i < T - 1) {
-            const float l = at(i - 1), r = at(i + 1);
-            if (l > r)
-                t = (float)i * hop_sec - hop_sec * 0.5f * (l - r) / (v - r);
-            else if (r > l)
-                t = (float)i * hop_sec + hop_sec * 0.5f * (r - l) / (v - l);
-        }
+        const bool refine = i > 0 && i < T - 1;
+        const float t = hft_event_time(i, v, refine ? at(i - 1) : 0.0f, refine ? at(i + 1) : 0.0f, refine, hop_sec);
         out.push_back({i, t});
     }
 }
@@ -1050,4 +1100,529 @@ void hft_transformer_result_free(struct hft_transformer_result* result) {
     std::free(result->mpe_output);
     std::free(result->velocity_output);
     std::memset(result, 0, sizeof(*result));
+}
+
+// ─── Streaming transcription ────────────────────────────────────────────────
+//
+// The stream reproduces hft_transformer_transcribe() step by step:
+// - the log-mel frames are computed as soon as their samples are received
+//   (the frames that read the zero padding of the end are computed at the end
+//   of the stream),
+// - the windows are run as soon as their n_frame + 2 * n_margin frames are
+//   available (the margin of the last windows is padded at the end),
+// - the events of the onset and offset heads are detected run by run (a run
+//   is a sequence of frames with the same value, whose frames are events or
+//   not depending on the values of the runs before and after it), with the
+//   same refinement of their time as hft_detect_event(),
+// - the note of an onset is decided once the next onset of its pitch and the
+//   offset events until the next onset are known, as in hft_extract_notes(),
+//   and the note is final once the next note of its pitch is decided (as it can
+//   end the note).
+// The memory does not depend on the duration of the stream: only the samples,
+// the frames and the events that can still be used are kept.
+
+namespace {
+
+// The events of one head of one pitch, detected run by run.
+struct hft_stream_detector {
+    bool has_run = false;
+    int start = 0; // the first frame of the current run
+    int end = 0;   // the last frame of the current run
+    float value = 0.0f;
+    bool has_prev = false;
+    float prev = 0.0f; // the value of the previous run
+
+    // Adds the value of the next frame and appends the events of the run that
+    // it closes (if the value differs).
+    void push(int frame, float v, float threshold, float hop_sec, std::vector<hft_event>& events) {
+        if (has_run && v == value) {
+            end = frame;
+            return;
+        }
+        if (has_run)
+            close(true, v, threshold, hop_sec, events);
+        has_prev = has_run;
+        prev = value;
+        has_run = true;
+        start = frame;
+        end = frame;
+        value = v;
+    }
+
+    // Closes the current run, followed by a run of value `next` or by the end
+    // of the frames (the last frame of the run is then the last frame).
+    void close(bool has_next, float next, float threshold, float hop_sec, std::vector<hft_event>& events) const {
+        const float v = value;
+        if (v < threshold)
+            return;
+        // See hft_detect_event(): the first different value on each side must
+        // be smaller (or there is none).
+        if (has_prev && !(v > prev))
+            return;
+        if (has_next && !(v > next))
+            return;
+        for (int i = start; i <= end; i++) {
+            const bool refine = i > 0 && (has_next || i < end);
+            const float l = i > start ? v : prev;
+            const float r = i < end ? v : next;
+            events.push_back({i, hft_event_time(i, v, l, r, refine, hop_sec)});
+        }
+    }
+
+    // The frames before this one are decided (the frames of a run below the
+    // threshold are never events, they are decided with `end_frame`, the next
+    // frame).
+    int decided(float threshold, int end_frame) const {
+        if (!has_run)
+            return 0;
+        return value < threshold ? end_frame : start;
+    }
+};
+
+// An onset of a pitch waiting for its note to be decided.
+struct hft_stream_onset {
+    hft_event event;
+    float velocity = 0.0f;
+    int first_mpe = -1; // the first frame after the onset whose mpe is below the threshold
+};
+
+struct hft_stream_pitch {
+    hft_stream_detector onset_detector;
+    hft_stream_detector offset_detector;
+    std::deque<hft_stream_onset> onsets;
+    std::deque<hft_event> offsets;
+    // The velocities and the mpe values of the frames of the current run of
+    // the onset head, from run_frame, if its frames can become onsets (if the
+    // value of the run is above the threshold).
+    std::vector<float> run_velocities;
+    std::vector<float> run_mpes;
+    int run_frame = 0;
+    bool has_pending = false;
+    hft_transformer_note_event pending{};
+};
+
+} // namespace
+
+struct hft_transformer_stream {
+    hft_transformer_ctx* ctx = nullptr;
+    // The center-padded samples (the left padding is added at the beginning),
+    // from the padded sample sample_offset.
+    std::vector<float> samples;
+    int64_t sample_offset = 0;
+    int64_t n_padded = 0;
+    int64_t n_samples = 0;
+    // The log-mel frames [frame, n_mels], from the frame mel_offset.
+    std::vector<float> mel;
+    int64_t mel_offset = 0;
+    int64_t n_mel = 0;
+    int64_t T_mel = -1; // known at the end of the stream
+    int64_t n_windows = 0;
+    int64_t n_heads = 0; // the frames of the heads processed
+    bool finished = false;
+    std::vector<hft_stream_pitch> pitches;
+    std::vector<hft_transformer_note_event> notes; // the final notes, not yet taken
+    std::vector<float> window, tapbuf, encbuf, pitch_major;
+    hft_window_out wout;
+};
+
+static float hft_stream_hop_sec(const hft_transformer_ctx* ctx) {
+    return (float)ctx->hp.hop_size / (float)ctx->hp.sample_rate;
+}
+
+// Computes the log-mel frames whose samples are received (all the frames at
+// the end of the stream).
+static bool hft_stream_compute_mel(hft_transformer_stream* s) {
+    const auto& hp = s->ctx->hp;
+    const int64_t hop = hp.hop_size;
+    const int64_t n_fft = hp.n_fft;
+    const int64_t end = s->finished ? s->T_mel : (s->n_padded >= n_fft ? (s->n_padded - n_fft) / hop + 1 : 0);
+    if (end <= s->n_mel)
+        return true;
+    const int64_t first = s->n_mel * hop - s->sample_offset;
+    const int64_t length = (end - 1) * hop + n_fft - s->n_mel * hop;
+    if (first < 0 || first + length > (int64_t)s->samples.size())
+        return false;
+    int T = 0;
+    auto frames = hft_log_mel_frames(s->ctx, s->samples.data() + first, (int)length, T);
+    if (T != (int)(end - s->n_mel))
+        return false;
+    s->mel.insert(s->mel.end(), frames.begin(), frames.end());
+    s->n_mel = end;
+    // The samples before the next frame are no longer used.
+    const int64_t keep = s->n_mel * hop - s->sample_offset;
+    if (keep > 0) {
+        s->samples.erase(s->samples.begin(),
+                         s->samples.begin() + (std::ptrdiff_t)std::min<int64_t>(keep, s->samples.size()));
+        s->sample_offset += keep;
+    }
+    return true;
+}
+
+// Adds the values of the heads of the frame to the pitch, see
+// hft_extract_notes().
+static void hft_stream_push(hft_transformer_stream* s, hft_stream_pitch& ps, int frame, float onset, float offset,
+                            float mpe, float velocity) {
+    const auto& p = s->ctx->params;
+    const float hop_sec = hft_stream_hop_sec(s->ctx);
+
+    // The mpe of the frame is the first one below the threshold of the onsets
+    // that are before it.
+    if (mpe < p.mpe_threshold) {
+        for (auto& o : ps.onsets) {
+            if (o.first_mpe < 0 && o.event.frame < frame)
+                o.first_mpe = frame;
+        }
+    }
+
+    std::vector<hft_event> events;
+    ps.offset_detector.push(frame, offset, p.offset_threshold, hop_sec, events);
+    ps.offsets.insert(ps.offsets.end(), events.begin(), events.end());
+
+    const bool new_run = !ps.onset_detector.has_run || onset != ps.onset_detector.value;
+    events.clear();
+    ps.onset_detector.push(frame, onset, p.onset_threshold, hop_sec, events);
+    for (const auto& e : events) {
+        hft_stream_onset o;
+        o.event = e;
+        o.velocity = ps.run_velocities[(size_t)(e.frame - ps.run_frame)];
+        for (int f = e.frame + 1; f < frame && o.first_mpe < 0; f++) {
+            if (ps.run_mpes[(size_t)(f - ps.run_frame)] < p.mpe_threshold)
+                o.first_mpe = f;
+        }
+        if (o.first_mpe < 0 && e.frame < frame && mpe < p.mpe_threshold)
+            o.first_mpe = frame;
+        ps.onsets.push_back(o);
+    }
+    if (new_run) {
+        ps.run_velocities.clear();
+        ps.run_mpes.clear();
+        ps.run_frame = frame;
+    }
+    // The frames of a run below the threshold are never onsets (their values
+    // are not kept, a run can be as long as the stream for a silent pitch).
+    if (onset >= p.onset_threshold) {
+        ps.run_velocities.push_back(velocity);
+        ps.run_mpes.push_back(mpe);
+    }
+}
+
+// The time before which no onset of the pitch that is not yet decided can be
+// (the refined time of an event is at most half a frame before its frame).
+static double hft_stream_onset_bound(const hft_transformer_stream* s, const hft_stream_pitch& ps) {
+    const double hop_sec = (double)hft_stream_hop_sec(s->ctx);
+    double t = ((double)s->n_heads - 1.0) * hop_sec;
+    if (!ps.onsets.empty())
+        t = std::min(t, (double)ps.onsets.front().event.time);
+    if (ps.onset_detector.has_run && ps.onset_detector.value >= s->ctx->params.onset_threshold)
+        t = std::min(t, ((double)ps.onset_detector.start - 1.0) * hop_sec);
+    return t;
+}
+
+// Decides the notes whose onset, next onset and offset events are known, see
+// hft_extract_notes(). `T` is the number of frames at the end of the stream
+// (-1 before).
+static void hft_stream_decide(hft_transformer_stream* s, hft_stream_pitch& ps, int pitch, int T) {
+    const auto& hp = s->ctx->hp;
+    const auto& p = s->ctx->params;
+    const float hop_sec = hft_stream_hop_sec(s->ctx);
+    const bool final = T >= 0;
+
+    while (!ps.onsets.empty()) {
+        const auto& o = ps.onsets.front();
+        const int loc_onset = o.event.frame;
+        const float time_onset = o.event.time;
+        int loc_next;
+        float time_next;
+        if (ps.onsets.size() > 1) {
+            loc_next = ps.onsets[1].event.frame;
+            time_next = ps.onsets[1].event.time;
+        } else if (final) {
+            loc_next = T;
+            time_next = (float)(loc_next - 1) * hop_sec;
+        } else {
+            // The next onset is not yet known, but it only caps the end of the
+            // note: the end is decided if the first offset event or the first
+            // mpe below the threshold is known and if no onset can be before
+            // it (with exactly the result of hft_extract_notes()).
+            const int n = (int)s->n_heads;
+            const int decided_onsets = ps.onset_detector.decided(p.onset_threshold, n);
+            const int decided_offsets = ps.offset_detector.decided(p.offset_threshold, n);
+            while (!ps.offsets.empty() && ps.offsets.front().frame <= loc_onset)
+                ps.offsets.pop_front();
+            const bool has_offset = !ps.offsets.empty();
+            const int loc_offset = has_offset ? ps.offsets.front().frame : -1;
+            float offset_value;
+            if (has_offset && (o.first_mpe < 0 || loc_offset <= o.first_mpe) && decided_onsets >= loc_offset) {
+                // The first offset is before the first mpe below the threshold
+                // (the mpe of the frames before the offset are known).
+                offset_value = ps.offsets.front().time;
+            } else if (o.first_mpe >= 0 && (!has_offset || o.first_mpe < loc_offset) && decided_offsets > o.first_mpe &&
+                       decided_onsets > o.first_mpe) {
+                // The first mpe below the threshold is before the first offset.
+                offset_value = (float)o.first_mpe * hop_sec;
+            } else {
+                break;
+            }
+            const int vel = (int)std::lround(o.velocity);
+            ps.onsets.pop_front();
+            if (p.ignore_zero_velocity && vel <= 0)
+                continue;
+            if (ps.has_pending) {
+                if (time_onset < ps.pending.offset_time)
+                    ps.pending.offset_time = time_onset;
+                s->notes.push_back(ps.pending);
+            }
+            ps.pending = {time_onset, offset_value, (int)hp.begin_note + pitch, std::max(0, std::min(127, vel))};
+            ps.has_pending = true;
+            continue;
+        }
+        // The offset events until the next onset must be known (an offset
+        // after the next onset is equivalent to no offset).
+        if (!final && ps.offset_detector.decided(p.offset_threshold, (int)s->n_heads) <= loc_next)
+            break;
+
+        while (!ps.offsets.empty() && ps.offsets.front().frame <= loc_onset)
+            ps.offsets.pop_front();
+        int loc_offset = loc_onset + 1;
+        float time_offset = 0.0f;
+        bool flag_offset = false;
+        if (!ps.offsets.empty() && ps.offsets.front().frame <= loc_next) {
+            loc_offset = ps.offsets.front().frame;
+            time_offset = ps.offsets.front().time;
+            flag_offset = true;
+        }
+        if (loc_offset > loc_next) {
+            loc_offset = loc_next;
+            time_offset = time_next;
+        }
+
+        int loc_mpe = loc_onset + 1;
+        float time_mpe = 0.0f;
+        bool flag_mpe = false;
+        const int mpe_end = final ? std::min(loc_next, T) : loc_next;
+        if (o.first_mpe >= 0 && o.first_mpe < mpe_end) {
+            loc_mpe = o.first_mpe;
+            flag_mpe = true;
+            time_mpe = (float)loc_mpe * hop_sec;
+        }
+
+        float offset_value;
+        if (!flag_offset && !flag_mpe)
+            offset_value = time_next;
+        else if (flag_offset && !flag_mpe)
+            offset_value = time_offset;
+        else if (!flag_offset && flag_mpe)
+            offset_value = time_mpe;
+        else
+            offset_value = (loc_offset <= loc_mpe) ? time_offset : time_mpe;
+
+        const int vel = (int)std::lround(o.velocity);
+        ps.onsets.pop_front();
+        if (p.ignore_zero_velocity && vel <= 0)
+            continue;
+
+        // A re-onset of the same pitch ends the previous note, which is then
+        // final.
+        if (ps.has_pending) {
+            if (time_onset < ps.pending.offset_time)
+                ps.pending.offset_time = time_onset;
+            s->notes.push_back(ps.pending);
+        }
+        ps.pending = {time_onset, offset_value, (int)hp.begin_note + pitch, std::max(0, std::min(127, vel))};
+        ps.has_pending = true;
+    }
+    if (final && ps.has_pending) {
+        s->notes.push_back(ps.pending);
+        ps.has_pending = false;
+    }
+    if (final) {
+        ps.offsets.clear();
+        return;
+    }
+    // A re-onset can only end the pending note if it starts before its end:
+    // the note is final if it ends before the next possible onset.
+    if (ps.has_pending && (double)ps.pending.offset_time <= hft_stream_onset_bound(s, ps)) {
+        s->notes.push_back(ps.pending);
+        ps.has_pending = false;
+    }
+    // Only the offset events that can be the first event after an onset are
+    // kept: the first one after each waiting onset and the ones after the
+    // first frame of the future onsets (the frames of the current run of the
+    // onset head or the next frames).
+    const bool open_onsets = ps.onset_detector.has_run && ps.onset_detector.value >= p.onset_threshold;
+    const int future = open_onsets ? ps.onset_detector.start : (int)s->n_heads;
+    std::deque<hft_event> offsets;
+    size_t k = 0;
+    for (const auto& e : ps.offsets) {
+        bool keep = e.frame > future;
+        while (k < ps.onsets.size() && ps.onsets[k].event.frame < e.frame) {
+            // e is the first event after the onsets before it that are not
+            // yet matched.
+            keep = true;
+            k++;
+        }
+        if (keep)
+            offsets.push_back(e);
+    }
+    ps.offsets.swap(offsets);
+}
+
+// Processes the frames of the heads of a window.
+static void hft_stream_process_heads(hft_transformer_stream* s, const hft_window_out& w, int n_frames) {
+    const int K = (int)s->ctx->hp.classes_num;
+    for (int f = 0; f < n_frames; f++) {
+        const int frame = (int)s->n_heads + f;
+        for (int pitch = 0; pitch < K; pitch++) {
+            const size_t i = (size_t)f * K + pitch;
+            hft_stream_push(s, s->pitches[(size_t)pitch], frame, w.onset[i], w.offset[i], w.mpe[i], w.velocity[i]);
+        }
+    }
+    s->n_heads += n_frames;
+    for (int pitch = 0; pitch < K; pitch++)
+        hft_stream_decide(s, s->pitches[(size_t)pitch], pitch, -1);
+}
+
+// Runs the windows whose frames are available (all the windows at the end of
+// the stream), as hft_forward().
+static bool hft_stream_run_windows(hft_transformer_stream* s) {
+    const auto& hp = s->ctx->hp;
+    const int64_t bins = hp.n_mels;
+    const int64_t margin = hp.n_margin;
+    const int64_t NF = hp.n_frame;
+    const int64_t rows = NF + 2 * margin;
+    const float minv = std::log(hp.mel_eps);
+    const int64_t total = s->finished ? ((s->T_mel + NF - 1) / NF) * NF : -1;
+    while (true) {
+        const int64_t base = s->n_windows * NF;
+        if (s->finished ? base >= total : base + NF + margin > s->n_mel)
+            break;
+        s->window.assign((size_t)(rows * bins), minv);
+        for (int64_t r = 0; r < rows; r++) {
+            const int64_t m = base - margin + r;
+            if (m < 0 || m >= s->n_mel || (s->finished && m >= s->T_mel))
+                continue;
+            std::memcpy(s->window.data() + (size_t)(r * bins), s->mel.data() + (size_t)((m - s->mel_offset) * bins),
+                        (size_t)bins * sizeof(float));
+        }
+        if (!hft_run_window(s->ctx, s->window.data(), s->tapbuf, s->encbuf, s->pitch_major, s->wout))
+            return false;
+        hft_stream_process_heads(s, s->wout, (int)NF);
+        s->n_windows++;
+        // The frames before the margin of the next window are no longer used.
+        const int64_t keep = s->n_windows * NF - margin - s->mel_offset;
+        if (keep > 0) {
+            const int64_t n = std::min<int64_t>(keep, (int64_t)s->mel.size() / bins);
+            s->mel.erase(s->mel.begin(), s->mel.begin() + (std::ptrdiff_t)(n * bins));
+            s->mel_offset += n;
+        }
+    }
+    return true;
+}
+
+struct hft_transformer_stream* hft_transformer_stream_init(struct hft_transformer_ctx* ctx) {
+    if (!ctx)
+        return nullptr;
+    auto* s = new hft_transformer_stream();
+    s->ctx = ctx;
+    s->pitches.resize(ctx->hp.classes_num);
+    // The left center padding.
+    s->samples.assign(ctx->hp.n_fft / 2, 0.0f);
+    s->n_padded = (int64_t)s->samples.size();
+    return s;
+}
+
+void hft_transformer_stream_free(struct hft_transformer_stream* stream) {
+    delete stream;
+}
+
+int hft_transformer_stream_process(struct hft_transformer_stream* s, const float* pcm, int n_samples) {
+    if (!s || s->finished || (!pcm && n_samples > 0) || n_samples < 0)
+        return -1;
+    s->samples.insert(s->samples.end(), pcm, pcm + n_samples);
+    s->n_padded += n_samples;
+    s->n_samples += n_samples;
+    if (!hft_stream_compute_mel(s))
+        return -2;
+    if (!hft_stream_run_windows(s))
+        return -2;
+    return 0;
+}
+
+int hft_transformer_stream_finish(struct hft_transformer_stream* s) {
+    if (!s)
+        return -1;
+    if (s->finished)
+        return 0;
+    s->finished = true;
+    const auto& hp = s->ctx->hp;
+    if (s->n_samples <= 0)
+        return 0;
+    // The right center padding (see core_mel::compute()).
+    s->samples.insert(s->samples.end(), hp.n_fft / 2, 0.0f);
+    s->n_padded += hp.n_fft / 2;
+    s->T_mel = (s->n_padded - (int64_t)hp.n_fft) / (int64_t)hp.hop_size + 1;
+    if (!hft_stream_compute_mel(s))
+        return -2;
+    if (!hft_stream_run_windows(s))
+        return -2;
+    // The end of the frames closes the current runs of the detectors.
+    const float hop_sec = hft_stream_hop_sec(s->ctx);
+    const auto& p = s->ctx->params;
+    const int K = (int)hp.classes_num;
+    std::vector<hft_event> events;
+    for (int pitch = 0; pitch < K; pitch++) {
+        auto& ps = s->pitches[(size_t)pitch];
+        events.clear();
+        if (ps.offset_detector.has_run)
+            ps.offset_detector.close(false, 0.0f, p.offset_threshold, hop_sec, events);
+        ps.offsets.insert(ps.offsets.end(), events.begin(), events.end());
+        events.clear();
+        if (ps.onset_detector.has_run)
+            ps.onset_detector.close(false, 0.0f, p.onset_threshold, hop_sec, events);
+        for (const auto& e : events) {
+            hft_stream_onset o;
+            o.event = e;
+            o.velocity = ps.run_velocities[(size_t)(e.frame - ps.run_frame)];
+            for (int f = e.frame + 1; f < (int)s->n_heads && o.first_mpe < 0; f++) {
+                if (ps.run_mpes[(size_t)(f - ps.run_frame)] < p.mpe_threshold)
+                    o.first_mpe = f;
+            }
+            ps.onsets.push_back(o);
+        }
+        ps.onset_detector.has_run = false;
+        ps.offset_detector.has_run = false;
+        hft_stream_decide(s, ps, pitch, (int)s->n_heads);
+    }
+    return 0;
+}
+
+int hft_transformer_stream_take_notes(struct hft_transformer_stream* s, struct hft_transformer_result* result) {
+    if (!s || !result)
+        return -1;
+    std::memset(result, 0, sizeof(*result));
+    if (s->notes.empty())
+        return 0;
+    result->note_events =
+        (hft_transformer_note_event*)std::malloc(s->notes.size() * sizeof(hft_transformer_note_event));
+    if (!result->note_events)
+        return -3;
+    std::memcpy(result->note_events, s->notes.data(), s->notes.size() * sizeof(hft_transformer_note_event));
+    result->n_notes = (int)s->notes.size();
+    result->n_classes = (int)s->ctx->hp.classes_num;
+    s->notes.clear();
+    return 0;
+}
+
+double hft_transformer_stream_time(const struct hft_transformer_stream* s) {
+    if (!s)
+        return 0.0;
+    if (s->finished)
+        return std::numeric_limits<double>::infinity();
+    double t = std::numeric_limits<double>::infinity();
+    for (const auto& ps : s->pitches) {
+        if (ps.has_pending)
+            t = std::min(t, (double)ps.pending.onset_time);
+        t = std::min(t, hft_stream_onset_bound(s, ps));
+    }
+    return std::max(t, 0.0);
 }
